@@ -1,0 +1,18 @@
+# One-click hosting on Render: https://render.com/deploy
+services:
+  - type: web
+    name: speakeasy
+    runtime: node
+    plan: free
+    buildCommand: npm run build
+    startCommand: npm start
+    healthCheckPath: /api/status
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: APP_PASSCODE
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GOOGLE_TRANSLATE_API_KEY
+        sync: false
