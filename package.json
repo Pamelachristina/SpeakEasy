@@ -1,12 +1,19 @@
 {
-    "name": "speakeasy",
-    "version": "1.0.0",
-    "scripts": {
-      "start": "concurrently \"npm run server\" \"npm run client\"",
-      "server": "cd server && node server.js",
-      "client": "cd client && npm start"
-    },
-    "devDependencies": {
-      "concurrently": "^6.2.0"
-    }
+  "name": "speakeasy",
+  "version": "2.0.0",
+  "private": true,
+  "description": "A pocket translator for real conversations. Installable web app for your phone.",
+  "scripts": {
+    "install:all": "npm ci --prefix server && npm ci --prefix client --include=dev",
+    "build": "npm run install:all && npm run build --prefix client",
+    "start": "node server/server.js",
+    "dev": "concurrently -n server,client -c cyan,magenta \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "test": "npm test --prefix server && npm test --prefix client"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.5"
   }
+}
