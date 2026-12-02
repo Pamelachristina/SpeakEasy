@@ -2,40 +2,51 @@
 // so API keys never reach the phone.
 const fs = require('fs');
 const path = require('path');
-const OpenAI = require('openai');
-const { toFile } = require('openai');
+const Anthropic = require('@anthropic-ai/sdk');
 const { Translate } = require('@google-cloud/translate').v2;
+const speech = require('@google-cloud/speech');
 
 const LOCAL_KEY_FILE = path.join(__dirname, '..', 'credentials', 'google-cloud-key.json');
+const SPEECH_REST_URL = 'https://speech.googleapis.com/v1/speech:recognize';
 
-// Google Translate accepts three kinds of credentials. Pick whichever is set:
-//  1. GOOGLE_TRANSLATE_API_KEY: a plain API key (easiest for hosting)
+// Google (Translate and Speech-to-Text) accepts three kinds of credentials.
+// Pick whichever is set:
+//  1. GOOGLE_API_KEY: a plain API key (easiest for hosting)
 //  2. GOOGLE_CREDENTIALS_JSON: the whole service-account JSON pasted into one env var
 //  3. GOOGLE_APPLICATION_CREDENTIALS or credentials/google-cloud-key.json: a key file on disk
-function googleTranslateOptions(env = process.env) {
-  if (env.GOOGLE_TRANSLATE_API_KEY) return { key: env.GOOGLE_TRANSLATE_API_KEY };
+function googleAuth(env = process.env) {
+  const key = env.GOOGLE_API_KEY || env.GOOGLE_TRANSLATE_API_KEY;
+  if (key) return { apiKey: key };
   if (env.GOOGLE_CREDENTIALS_JSON) {
     const credentials = JSON.parse(env.GOOGLE_CREDENTIALS_JSON);
-    return { credentials, projectId: credentials.project_id };
+    return { clientOptions: { credentials, projectId: credentials.project_id } };
   }
-  if (env.GOOGLE_APPLICATION_CREDENTIALS) return {};
-  if (fs.existsSync(LOCAL_KEY_FILE)) return { keyFilename: LOCAL_KEY_FILE };
+  if (env.GOOGLE_APPLICATION_CREDENTIALS) return { clientOptions: {} };
+  if (fs.existsSync(LOCAL_KEY_FILE)) return { clientOptions: { keyFilename: LOCAL_KEY_FILE } };
   return null;
 }
 
-function createServices(env = process.env) {
-  const googleOptions = googleTranslateOptions(env);
-  const translator = googleOptions ? new Translate(googleOptions) : null;
-  const openai = env.OPENAI_API_KEY ? new OpenAI({ apiKey: env.OPENAI_API_KEY }) : null;
+const SUGGESTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    suggestions: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['suggestions'],
+  additionalProperties: false,
+};
 
-  const suggestModel = env.OPENAI_SUGGEST_MODEL || 'gpt-4o-mini';
-  const transcribeModel = env.OPENAI_TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe';
+function createServices(env = process.env, { fetchImpl = globalThis.fetch } = {}) {
+  const google = googleAuth(env);
+  const translator = google ? new Translate(google.apiKey ? { key: google.apiKey } : google.clientOptions) : null;
+  const speechClient = google?.clientOptions ? new speech.SpeechClient(google.clientOptions) : null;
+  const claude = env.ANTHROPIC_API_KEY ? new Anthropic({ apiKey: env.ANTHROPIC_API_KEY }) : null;
+  const suggestModel = env.CLAUDE_MODEL || 'claude-opus-5-5';
 
   return {
     status: {
       translate: Boolean(translator),
-      transcribe: Boolean(openai),
-      suggest: Boolean(openai),
+      transcribe: Boolean(google),
+      suggest: Boolean(claude),
     },
 
     async translate(text, from, to) {
@@ -44,42 +55,71 @@ function createServices(env = process.env) {
       return translation;
     },
 
+    // The phone sends 16 kHz mono WAV (it converts its recording first), which
+    // Google Speech-to-Text accepts as LINEAR16 on every account.
     async transcribe(buffer, mimeType, language) {
-      if (!openai) throw new ServiceUnavailable('Voice transcription is not configured on the server.');
-      const file = await toFile(buffer, `speech.${extensionFor(mimeType)}`, { type: mimeType });
-      const result = await openai.audio.transcriptions.create({
-        file,
-        model: transcribeModel,
-        ...(language ? { language } : {}),
-      });
-      return (result.text || '').trim();
+      if (!google) throw new ServiceUnavailable('Voice transcription is not configured on the server.');
+      const request = {
+        config: {
+          encoding: 'LINEAR16',
+          sampleRateHertz: wavSampleRate(buffer) || 16000,
+          languageCode: language || 'en-US',
+          enableAutomaticPunctuation: true,
+        },
+        audio: { content: buffer.toString('base64') },
+      };
+      let results;
+      if (google.apiKey) {
+        const res = await fetchImpl(`${SPEECH_REST_URL}?key=${encodeURIComponent(google.apiKey)}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(`Speech-to-Text ${res.status}: ${data.error?.message || 'request failed'}`);
+        results = data.results;
+      } else {
+        [{ results }] = await speechClient.recognize(request);
+      }
+      return (results || [])
+        .map((r) => r.alternatives?.[0]?.transcript || '')
+        .join(' ')
+        .trim();
     },
 
     async suggest({ heard, myLanguageName, theirLanguageName }) {
-      if (!openai) throw new ServiceUnavailable('Reply suggestions are not configured on the server.');
-      const completion = await openai.chat.completions.create({
+      if (!claude) throw new ServiceUnavailable('Reply suggestions are not configured on the server.');
+      const response = await claude.beta.messages.create({
         model: suggestModel,
-        temperature: 0.7,
-        max_tokens: 200,
-        response_format: { type: 'json_object' },
+        max_tokens: 16000,
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+        output_config: {
+          effort: 'low',
+          format: { type: 'json_schema', schema: SUGGESTION_SCHEMA },
+        },
+        system:
+          'You help a traveler hold a spoken conversation through a translator app. ' +
+          'Give exactly three short, natural replies (under 15 words each) the traveler could say next, ' +
+          `written in ${myLanguageName}. Vary them: for example a direct answer, a follow-up question, and a polite closing.`,
         messages: [
-          {
-            role: 'system',
-            content:
-              'You help a traveler hold a spoken conversation through a translator app. ' +
-              'Reply only with JSON of the form {"suggestions": ["...", "...", "..."]}. ' +
-              'Give exactly three short, natural replies (under 15 words each) the traveler could say next, ' +
-              `written in ${myLanguageName}. No numbering, no quotes, no explanations.`,
-          },
           {
             role: 'user',
             content: `The other person (speaking ${theirLanguageName}) just said, translated: "${heard}"`,
           },
         ],
       });
-      return parseSuggestions(completion.choices[0]?.message?.content);
+      if (response.stop_reason === 'refusal') return [];
+      const text = response.content.find((b) => b.type === 'text')?.text;
+      return parseSuggestions(text);
     },
   };
+}
+
+// Reads the sample rate from a WAV header, so the server doesn't have to trust the client.
+function wavSampleRate(buffer) {
+  if (buffer.length < 28 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') return null;
+  return buffer.readUInt32LE(24);
 }
 
 function parseSuggestions(content) {
@@ -97,15 +137,6 @@ function parseSuggestions(content) {
   }
 }
 
-function extensionFor(mimeType = '') {
-  if (mimeType.includes('webm')) return 'webm';
-  if (mimeType.includes('mp4') || mimeType.includes('m4a') || mimeType.includes('aac')) return 'mp4';
-  if (mimeType.includes('ogg')) return 'ogg';
-  if (mimeType.includes('wav')) return 'wav';
-  if (mimeType.includes('mpeg') || mimeType.includes('mp3')) return 'mp3';
-  return 'webm';
-}
-
 class ServiceUnavailable extends Error {
   constructor(message) {
     super(message);
@@ -114,4 +145,4 @@ class ServiceUnavailable extends Error {
   }
 }
 
-module.exports = { createServices, parseSuggestions, extensionFor, googleTranslateOptions };
+module.exports = { createServices, parseSuggestions, googleAuth, wavSampleRate };

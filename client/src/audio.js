@@ -1,6 +1,7 @@
-// Recording and reading aloud. Voice input records audio with MediaRecorder and
-// sends it to our server to transcribe. This works the same on iPhone Safari,
-// iPhone home-screen apps and Android, unlike the browser's built-in speech
+// Recording and reading aloud. Voice input records audio with MediaRecorder,
+// converts it to 16 kHz mono WAV, and sends it to our server, which transcribes
+// it with Google Speech-to-Text. This works the same on iPhone Safari, iPhone
+// home-screen apps and Android, unlike the browser's built-in speech
 // recognition, which iOS doesn't support reliably.
 
 const MIME_CANDIDATES = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
@@ -87,6 +88,59 @@ export async function startRecording({ onAutoStop } = {}) {
       return stop();
     },
   };
+}
+
+// ---- Converting to WAV ----
+// iPhone records AAC in an MP4 container, which Google Speech-to-Text doesn't
+// accept. Every browser can decode its own recording, so we decode it here and
+// re-encode it as plain 16-bit PCM WAV at 16 kHz, the format Google handles best.
+export const TARGET_SAMPLE_RATE = 16000;
+
+export async function toWav(blob, sampleRate = TARGET_SAMPLE_RATE) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    let decoded;
+    try {
+      decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+    } catch {
+      throw new Error("Couldn't read that recording. Please try again.");
+    }
+    const length = Math.max(1, Math.ceil(decoded.duration * sampleRate));
+    const offline = new OfflineAudioContext(1, length, sampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const rendered = await offline.startRendering();
+    return encodeWav(rendered.getChannelData(0), sampleRate);
+  } finally {
+    ctx.close?.();
+  }
+}
+
+export function encodeWav(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const write = (offset, text) => [...text].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+  write(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  write(8, 'WAVE');
+  write(12, 'fmt ');
+  view.setUint32(16, 16, true); // fmt chunk size
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  write(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
 }
 
 // ---- Reading aloud ----

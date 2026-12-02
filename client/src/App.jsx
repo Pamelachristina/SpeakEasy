@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { LANGUAGES, findLanguage } from './languages';
-import { canRecord, speak, startRecording, stopSpeaking, unlockSpeech } from './audio';
+import { canRecord, speak, startRecording, stopSpeaking, toWav, unlockSpeech } from './audio';
 import PasscodeScreen from './components/PasscodeScreen';
 import ShowOverlay from './components/ShowOverlay';
 import { CopyIcon, ExpandIcon, MicIcon, SendIcon, SpeakerIcon, StopIcon, SwapIcon, TrashIcon } from './components/Icons';
@@ -140,7 +140,9 @@ export default function App() {
       if (!blob) return setError('That was too short. Tap the mic, speak, then tap again to finish.');
       setBusy(speaker);
       try {
-        const text = await api.transcribe(blob, langFor(speaker).code);
+        const lang = langFor(speaker);
+        const wav = await toWav(blob);
+        const text = await api.transcribe(wav, lang.stt || lang.speech);
         if (!text) {
           setBusy(null);
           return setError("Didn't catch that. Try again a little closer to the phone.");

@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { createApp } = require('../app');
-const { parseSuggestions, extensionFor, googleTranslateOptions } = require('../services');
+const { createServices, parseSuggestions, googleAuth, wavSampleRate } = require('../services');
 
 const calls = [];
 const fakeServices = {
@@ -69,13 +69,49 @@ test('errors do not leak upstream details or stack traces', async () => {
   assert.doesNotMatch(body.error, /secret/);
 });
 
-test('transcribe accepts an iPhone-style mp4 upload', async () => {
+function fakeWav(sampleRate = 16000, samples = 1600) {
+  const b = Buffer.alloc(44 + samples * 2);
+  b.write('RIFF', 0); b.writeUInt32LE(36 + samples * 2, 4); b.write('WAVE', 8);
+  b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(sampleRate, 24); b.writeUInt32LE(sampleRate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
+  b.write('data', 36); b.writeUInt32LE(samples * 2, 40);
+  return b;
+}
+
+test('transcribe accepts a WAV upload with a full language tag', async () => {
   const form = new FormData();
-  form.append('language', 'es');
-  form.append('audio', new Blob([Buffer.alloc(2048)], { type: 'audio/mp4' }), 'speech.mp4');
+  form.append('language', 'es-ES');
+  form.append('audio', new Blob([fakeWav()], { type: 'audio/wav' }), 'speech.wav');
   const r = await fetch(base + '/api/transcribe', { method: 'POST', headers: { 'x-passcode': 'letmein' }, body: form });
   assert.deepEqual(await r.json(), { text: 'hola' });
-  assert.deepEqual(calls.at(-1), ['transcribe', 2048, 'audio/mp4', 'es']);
+  assert.deepEqual(calls.at(-1), ['transcribe', 44 + 3200, 'audio/wav', 'es-ES']);
+});
+
+test('Google Speech-to-Text is called over REST with the API key and LINEAR16', async () => {
+  let sent;
+  const fetchImpl = async (url, init) => {
+    sent = { url, body: JSON.parse(init.body) };
+    return { ok: true, json: async () => ({ results: [{ alternatives: [{ transcript: 'Soy de Madrid' }] }, { alternatives: [{ transcript: '¿y tú?' }] }] }) };
+  };
+  const services = createServices({ GOOGLE_API_KEY: 'gkey' }, { fetchImpl });
+  assert.deepEqual(services.status, { translate: true, transcribe: true, suggest: false });
+  const text = await services.transcribe(fakeWav(48000), 'audio/wav', 'es-ES');
+  assert.equal(text, 'Soy de Madrid ¿y tú?');
+  assert.match(sent.url, /speech:recognize\?key=gkey$/);
+  assert.equal(sent.body.config.encoding, 'LINEAR16');
+  assert.equal(sent.body.config.sampleRateHertz, 48000);
+  assert.equal(sent.body.config.languageCode, 'es-ES');
+});
+
+test('Speech-to-Text errors surface as server errors', async () => {
+  const fetchImpl = async () => ({ ok: false, status: 403, json: async () => ({ error: { message: 'API not enabled' } }) });
+  const services = createServices({ GOOGLE_API_KEY: 'gkey' }, { fetchImpl });
+  await assert.rejects(services.transcribe(fakeWav(), 'audio/wav', 'en-US'), /403: API not enabled/);
+});
+
+test('wavSampleRate reads the header and rejects non-WAV data', () => {
+  assert.equal(wavSampleRate(fakeWav(44100)), 44100);
+  assert.equal(wavSampleRate(Buffer.alloc(100)), null);
 });
 
 test('transcribe rejects an empty upload', async () => {
@@ -122,14 +158,14 @@ test('parseSuggestions handles messy model output', () => {
   assert.deepEqual(parseSuggestions('["a","b"]'), ['a', 'b']);
 });
 
-test('extensionFor maps recorder formats', () => {
-  assert.equal(extensionFor('audio/mp4'), 'mp4');
-  assert.equal(extensionFor('audio/webm;codecs=opus'), 'webm');
-  assert.equal(extensionFor(''), 'webm');
+test('google credentials prefer API key, then JSON env', () => {
+  assert.deepEqual(googleAuth({ GOOGLE_API_KEY: 'k' }), { apiKey: 'k' });
+  assert.deepEqual(googleAuth({ GOOGLE_TRANSLATE_API_KEY: 'old' }), { apiKey: 'old' });
+  const auth = googleAuth({ GOOGLE_CREDENTIALS_JSON: '{"project_id":"p","client_email":"x"}' });
+  assert.equal(auth.clientOptions.projectId, 'p');
 });
 
-test('google credentials prefer API key, then JSON env', () => {
-  assert.deepEqual(googleTranslateOptions({ GOOGLE_TRANSLATE_API_KEY: 'k' }), { key: 'k' });
-  const opts = googleTranslateOptions({ GOOGLE_CREDENTIALS_JSON: '{"project_id":"p","client_email":"x"}' });
-  assert.equal(opts.projectId, 'p');
+test('Claude suggestions are switched on by ANTHROPIC_API_KEY', () => {
+  assert.equal(createServices({ ANTHROPIC_API_KEY: 'sk-ant-test' }).status.suggest, true);
+  assert.equal(createServices({}).status.suggest, false);
 });

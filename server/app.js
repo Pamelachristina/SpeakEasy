@@ -55,7 +55,7 @@ function createApp({ services, passcode = process.env.APP_PASSCODE, staticDir, r
   api.post('/transcribe', upload.single('audio'), async (req, res, next) => {
     try {
       if (!req.file?.buffer?.length) return res.status(400).json({ error: 'No audio was received.' });
-      const language = cleanLanguage(req.body?.language)?.split('-')[0];
+      const language = cleanLanguage(req.body?.language);
       const text = await services.transcribe(req.file.buffer, req.file.mimetype, language);
       res.json({ text });
     } catch (err) {

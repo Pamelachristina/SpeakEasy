@@ -11,9 +11,9 @@ Started at MIT hacks.
 ```
  Phone (installed web app)                 Your server (one small Node app)
  ┌────────────────────────────┐   HTTPS    ┌──────────────────────────────────┐
- │ React app, cached offline  │ ─────────▶ │ /api/transcribe → OpenAI         │
- │ Records audio (MediaRecorder)          │ /api/translate  → Google Translate│
- │ Reads aloud (speechSynthesis)          │ /api/suggest    → OpenAI         │
+ │ React app, cached offline  │ ─────────▶ │ /api/transcribe → Google Speech  │
+ │ Records audio, sends WAV   │            │ /api/translate  → Google Translate│
+ │ Reads aloud (speechSynthesis)          │ /api/suggest    → Claude API     │
  └────────────────────────────┘            │ + serves the app itself          │
                                            │ API keys live here only          │
                                            └──────────────────────────────────┘
@@ -22,21 +22,22 @@ Started at MIT hacks.
 - **One address.** The server hands out the app and answers the API, so there's no CORS setup and no `localhost` URLs baked into the app.
 - **Keys stay on the server** as environment variables. Nothing secret is in the app or the repo.
 - **Passcode + rate limit.** Set `APP_PASSCODE` so only you can use your keys. Each device is limited to 60 requests a minute.
-- **Voice input works on iPhone.** The app records audio and the server transcribes it, instead of relying on the browser's built-in speech recognition, which iPhone doesn't support well (especially from the home screen).
+- **Voice input works on iPhone.** The app records audio, converts it to WAV on the phone, and the server transcribes it with Google Speech-to-Text, instead of relying on the browser's built-in speech recognition, which iPhone doesn't support well (especially from the home screen).
+- **Reply suggestions come from Claude** (`claude-opus-5-5` at low effort, with JSON output). If Claude ever declines a request, the API automatically retries it on a fallback model (`fallbacks: "default"`).
 - **Read-aloud** uses the phone's own voices, so it's free and instant.
 
 ## Put it on your phone
 
 ### 1. Get your keys
 
-- **OpenAI** (voice and suggestions): create an API key at platform.openai.com.
-- **Google Translate**: in Google Cloud Console, enable the *Cloud Translation API*, then create an API key under *APIs & Services › Credentials*. Restrict the key to the Cloud Translation API.
+- **Claude** (reply suggestions): create an API key at console.anthropic.com under *API Keys*. Add a little credit under *Billing*.
+- **Google Cloud** (translation and voice): in console.cloud.google.com, enable both the *Cloud Translation API* and the *Cloud Speech-to-Text API*. Then create one API key under *APIs & Services › Credentials*, and restrict it to those two APIs.
 
 ### 2. Host it (free) on Render
 
 1. Sign in at render.com with GitHub.
 2. **New › Blueprint**, and pick this repository. Render reads `render.yaml`.
-3. Fill in `APP_PASSCODE`, `OPENAI_API_KEY` and `GOOGLE_TRANSLATE_API_KEY` when asked.
+3. Fill in `APP_PASSCODE`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` when asked.
 4. Wait for the deploy, then open the `https://speakeasy-….onrender.com` address it gives you.
 
 On the free plan the server sleeps after 15 minutes without use, and the first request afterwards takes up to a minute to wake it. A paid plan or another host (Railway, Fly.io) avoids that.
@@ -73,6 +74,6 @@ npm test
 
 ```
 client/   React app (Vite), PWA manifest and service worker
-server/   Express API: app.js (routes), services.js (OpenAI, Google), server.js (start)
+server/   Express API: app.js (routes), services.js (Claude, Google), server.js (start)
 render.yaml  hosting blueprint
 ```

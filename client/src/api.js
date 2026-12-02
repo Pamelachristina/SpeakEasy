@@ -64,7 +64,7 @@ export const api = {
   transcribe: (blob, language) => {
     const form = new FormData();
     form.append('language', language);
-    form.append('audio', blob, `speech.${blob.type.includes('mp4') ? 'mp4' : 'webm'}`);
+    form.append('audio', blob, 'speech.wav');
     return request('transcribe', { body: form, timeoutMs: 45000 }).then((d) => d.text || '');
   },
 };
