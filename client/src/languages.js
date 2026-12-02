@@ -1,5 +1,5 @@
 // code: what Google Translate expects. speech: the voice to read it aloud with.
-// stt: the Google Speech-to-Text language, when it differs from speech.
+// stt / tts: the Google Speech-to-Text / Text-to-Speech language, when it differs from speech.
 export const LANGUAGES = [
   { code: 'en', speech: 'en-US', name: 'English', native: 'English' },
   { code: 'es', speech: 'es-ES', name: 'Spanish', native: 'Español' },
@@ -14,11 +14,11 @@ export const LANGUAGES = [
   { code: 'tr', speech: 'tr-TR', name: 'Turkish', native: 'Türkçe' },
   { code: 'ru', speech: 'ru-RU', name: 'Russian', native: 'Русский' },
   { code: 'uk', speech: 'uk-UA', name: 'Ukrainian', native: 'Українська' },
-  { code: 'ar', speech: 'ar-SA', name: 'Arabic', native: 'العربية', rtl: true },
+  { code: 'ar', speech: 'ar-SA', tts: 'ar-XA', name: 'Arabic', native: 'العربية', rtl: true },
   { code: 'he', speech: 'he-IL', name: 'Hebrew', native: 'עברית', rtl: true },
   { code: 'hi', speech: 'hi-IN', name: 'Hindi', native: 'हिन्दी' },
-  { code: 'zh-CN', speech: 'zh-CN', stt: 'cmn-Hans-CN', name: 'Chinese (Simplified)', native: '简体中文' },
-  { code: 'zh-TW', speech: 'zh-TW', stt: 'cmn-Hant-TW', name: 'Chinese (Traditional)', native: '繁體中文' },
+  { code: 'zh-CN', speech: 'zh-CN', stt: 'cmn-Hans-CN', tts: 'cmn-CN', name: 'Chinese (Simplified)', native: '简体中文' },
+  { code: 'zh-TW', speech: 'zh-TW', stt: 'cmn-Hant-TW', tts: 'cmn-TW', name: 'Chinese (Traditional)', native: '繁體中文' },
   { code: 'ja', speech: 'ja-JP', name: 'Japanese', native: '日本語' },
   { code: 'ko', speech: 'ko-KR', name: 'Korean', native: '한국어' },
   { code: 'vi', speech: 'vi-VN', name: 'Vietnamese', native: 'Tiếng Việt' },

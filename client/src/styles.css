@@ -592,3 +592,19 @@ button:disabled {
     transition: none !important;
   }
 }
+
+.voice-select {
+  flex: 1;
+  min-width: 0;
+  margin: 0 8px;
+  font-size: 14px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.translation .dots {
+  vertical-align: middle;
+}

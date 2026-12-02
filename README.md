@@ -11,9 +11,11 @@ Started at MIT hacks.
 ```
  Phone (installed web app)                 Your server (one small Node app)
  ┌────────────────────────────┐   HTTPS    ┌──────────────────────────────────┐
- │ React app, cached offline  │ ─────────▶ │ /api/transcribe → Google Speech  │
- │ Records audio, sends WAV   │            │ /api/translate  → Google Translate│
- │ Reads aloud (speechSynthesis)          │ /api/suggest    → Claude API     │
+ │ React app, cached offline  │ ─────────▶ │ /api/turn: one round trip        │
+ │ Records audio, sends WAV   │ ◀ stream ─ │   Google Speech-to-Text          │
+ │ Plays the voice it gets    │            │   → Google Translate             │
+ │                            │            │   → Google Text-to-Speech        │
+ │                            │            │ /api/suggest → Claude API        │
  └────────────────────────────┘            │ + serves the app itself          │
                                            │ API keys live here only          │
                                            └──────────────────────────────────┘
@@ -24,14 +26,15 @@ Started at MIT hacks.
 - **Passcode + rate limit.** Set `APP_PASSCODE` so only you can use your keys. Each device is limited to 60 requests a minute.
 - **Voice input works on iPhone.** The app records audio, converts it to WAV on the phone, and the server transcribes it with Google Speech-to-Text, instead of relying on the browser's built-in speech recognition, which iPhone doesn't support well (especially from the home screen).
 - **Reply suggestions come from Claude** (`claude-opus-5-5` at low effort, with JSON output). If Claude ever declines a request, the API automatically retries it on a fallback model (`fallbacks: "default"`).
-- **Read-aloud** uses the phone's own voices, so it's free and instant.
+- **One round trip per turn.** `/api/turn` transcribes, translates and voices a turn in a single request, streaming each result back as soon as it's ready, so the words show up before the voice does. The server logs how long each step took (`[turn] transcribe …ms, translate …ms, speak …ms`).
+- **Natural voices.** Read-aloud uses Google's Chirp 3 HD voices (pick female or male in the app). The phone's own voice is a setting, and the automatic backup if the natural voice fails.
 
 ## Put it on your phone
 
 ### 1. Get your keys
 
 - **Claude** (reply suggestions): create an API key at console.anthropic.com under *API Keys*. Add a little credit under *Billing*.
-- **Google Cloud** (translation and voice): in console.cloud.google.com, enable both the *Cloud Translation API* and the *Cloud Speech-to-Text API*. Then create one API key under *APIs & Services › Credentials*, and restrict it to those two APIs.
+- **Google Cloud** (translation and voice): in console.cloud.google.com, enable the *Cloud Translation API*, the *Cloud Speech-to-Text API* and the *Cloud Text-to-Speech API*. Then create one API key under *APIs & Services › Credentials*, and restrict it to those three APIs.
 
 ### 2. Host it (free) on Render
 
@@ -40,7 +43,12 @@ Started at MIT hacks.
 3. Fill in `APP_PASSCODE`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` when asked.
 4. Wait for the deploy, then open the `https://speakeasy-….onrender.com` address it gives you.
 
-On the free plan the server sleeps after 15 minutes without use, and the first request afterwards takes up to a minute to wake it. A paid plan or another host (Railway, Fly.io) avoids that.
+On the free plan the server sleeps after 15 minutes without use, and the first request afterwards takes up to a minute to wake it. Two ways around that:
+
+- **Free:** at cron-job.org, create a job that opens `https://<your-app>.onrender.com/api/status` every 10 minutes. One always-on service fits in Render's free monthly hours.
+- **Paid:** switch the service to Render's *Starter* plan, which never sleeps.
+
+Suggestions use `claude-opus-5-5`. They appear after the translation and never hold it up. To make them come back faster, set `CLAUDE_MODEL=claude-haiku-5-5`.
 
 ### 3. Install it
 

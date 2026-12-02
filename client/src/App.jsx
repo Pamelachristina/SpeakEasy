@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { LANGUAGES, findLanguage } from './languages';
-import { canRecord, speak, startRecording, stopSpeaking, toWav, unlockSpeech } from './audio';
+import { base64ToBlob, canRecord, playAudio, speak, startRecording, stopSpeaking, toWav, unlockSpeech } from './audio';
 import PasscodeScreen from './components/PasscodeScreen';
 import ShowOverlay from './components/ShowOverlay';
 import { CopyIcon, ExpandIcon, MicIcon, SendIcon, SpeakerIcon, StopIcon, SwapIcon, TrashIcon } from './components/Icons';
 
 const STORAGE_KEY = 'speakeasy.state.v2';
 const MAX_SAVED_MESSAGES = 100;
+const VOICES = [
+  { id: 'female', label: 'Natural (female)' },
+  { id: 'male', label: 'Natural (male)' },
+  { id: 'phone', label: 'Phone voice' },
+];
+const ttsLang = (lang) => lang.tts || lang.speech;
+const newId = () => Date.now() + Math.random().toString(36).slice(2, 6);
 
 function loadSaved() {
   try {
@@ -20,7 +27,10 @@ function loadSaved() {
 export default function App() {
   const saved = useRef(loadSaved()).current;
   const [phase, setPhase] = useState('loading'); // loading | locked | ready | unreachable
-  const [features, setFeatures] = useState({ translate: true, transcribe: true, suggest: true });
+  const [features, setFeatures] = useState({ translate: true, transcribe: true, suggest: true, speak: true });
+  const [voice, setVoice] = useState(saved.voice || 'female');
+  const [slowWake, setSlowWake] = useState(false);
+  const audioCache = useRef(new Map());
   const [mine, setMine] = useState(saved.mine || 'en');
   const [theirs, setTheirs] = useState(saved.theirs || 'es');
   const [messages, setMessages] = useState(saved.messages || []);
@@ -43,6 +53,8 @@ export default function App() {
   // ---- startup: check the server, and whether a passcode is needed ----
   const checkServer = useCallback(async () => {
     setPhase('loading');
+    setSlowWake(false);
+    const wakeTimer = setTimeout(() => setSlowWake(true), 2500);
     try {
       const status = await api.status();
       setFeatures(status.features);
@@ -57,7 +69,17 @@ export default function App() {
       setPhase('ready');
     } catch {
       setPhase('unreachable');
+    } finally {
+      clearTimeout(wakeTimer);
     }
+  }, []);
+
+  // Opening the app (or coming back to it) nudges the server awake, so it's
+  // ready by the time you tap a mic.
+  useEffect(() => {
+    const wake = () => document.visibilityState === 'visible' && api.status().catch(() => {});
+    document.addEventListener('visibilitychange', wake);
+    return () => document.removeEventListener('visibilitychange', wake);
   }, []);
 
   useEffect(() => {
@@ -68,12 +90,18 @@ export default function App() {
     try {
       localStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify({ mine, theirs, autoSpeak, messages: messages.slice(-MAX_SAVED_MESSAGES) })
+        JSON.stringify({
+          mine,
+          theirs,
+          autoSpeak,
+          voice,
+          messages: messages.slice(-MAX_SAVED_MESSAGES).filter((m) => m.translation),
+        })
       );
     } catch {
       /* storage full or private mode: nothing to do */
     }
-  }, [mine, theirs, autoSpeak, messages]);
+  }, [mine, theirs, autoSpeak, voice, messages]);
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -95,36 +123,100 @@ export default function App() {
     setError(err.message);
   };
 
-  // ---- the core: someone said something, translate it and read it aloud ----
-  const say = async (speaker, text) => {
+  // ---- reading aloud: natural Google voice, with the phone's voice as backup ----
+  const readAloud = async (message) => {
+    const to = findLanguage(message.to);
+    if (voice === 'phone' || !features.speak) return speak(message.translation, to.speech);
+    const key = `${message.id}:${voice}`;
+    let blob = audioCache.current.get(key);
+    if (!blob) {
+      try {
+        blob = await api.speakAudio(message.translation, ttsLang(to), voice);
+        audioCache.current.set(key, blob);
+      } catch {
+        return speak(message.translation, to.speech);
+      }
+    }
+    if (!(await playAudio(blob))) speak(message.translation, to.speech);
+  };
+
+  // ---- the core: one turn = (voice → words) → translation → spoken out loud ----
+  // It's a single request; the words appear as soon as they're ready and the
+  // voice follows right after.
+  const runTurn = async (speaker, { text, audio }) => {
     const from = langFor(speaker);
     const to = langFor(speaker === 'me' ? 'them' : 'me');
+    const id = newId();
+    const useNatural = autoSpeak && voice !== 'phone' && features.speak;
+    let heardNothing = false;
+    let created = false;
+    let translated = false;
+
+    const upsert = (fields) => {
+      const exists = created;
+      setMessages((prev) =>
+        exists
+          ? prev.map((m) => (m.id === id ? { ...m, ...fields } : m))
+          : [...prev, { id, speaker, from: from.code, to: to.code, translation: null, ...fields }]
+      );
+      created = true;
+      setBusy(null);
+    };
+
     setBusy(speaker);
     setError('');
     if (speaker === 'me') setSuggestions([]);
     try {
-      const translation = await api.translate(text, from.code, to.code);
-      const message = {
-        id: Date.now() + Math.random().toString(36).slice(2, 6),
-        speaker,
-        original: text,
-        translation,
-        from: from.code,
-        to: to.code,
-      };
-      setMessages((prev) => [...prev, message]);
-      if (autoSpeak) speak(translation, to.speech);
-      if (speaker === 'them' && features.suggest) {
-        api
-          .suggest(translation, me.name, them.name)
-          .then(setSuggestions)
-          .catch(() => setSuggestions([]));
-      }
+      await api.turn(
+        {
+          audio,
+          text,
+          from: from.code,
+          to: to.code,
+          listenAs: from.stt || from.speech,
+          speakAs: useNatural ? ttsLang(to) : '',
+          voice,
+        },
+        (event) => {
+          if (event.type === 'heard') {
+            if (event.text) upsert({ original: event.text });
+            else heardNothing = true;
+          } else if (event.type === 'translation') {
+            translated = true;
+            upsert({ original: event.text, translation: event.translation });
+            if (autoSpeak && !useNatural) speak(event.translation, to.speech);
+            if (speaker === 'them' && features.suggest) {
+              api
+                .suggest(event.translation, me.name, them.name)
+                .then(setSuggestions)
+                .catch(() => setSuggestions([]));
+            }
+          } else if (event.type === 'audio') {
+            const blob = base64ToBlob(event.audio, event.mime);
+            audioCache.current.set(`${id}:${voice}`, blob);
+            playAudio(blob).then((ok) => !ok && speakLatest(id));
+          } else if (event.type === 'audio-failed') {
+            speakLatest(id);
+          }
+        }
+      );
+      if (heardNothing) setError("Didn't catch that. Try again a little closer to the phone.");
     } catch (err) {
+      if (!translated) setMessages((prev) => prev.filter((m) => m.id !== id));
       handleApiError(err);
     } finally {
       setBusy(null);
     }
+  };
+
+  // Phone-voice backup for a message whose natural voice didn't come through.
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const speakLatest = (id) => {
+    setTimeout(() => {
+      const m = messagesRef.current.find((x) => x.id === id);
+      if (m?.translation) speak(m.translation, findLanguage(m.to).speech);
+    }, 0);
   };
 
   const toggleMic = async (speaker) => {
@@ -140,14 +232,8 @@ export default function App() {
       if (!blob) return setError('That was too short. Tap the mic, speak, then tap again to finish.');
       setBusy(speaker);
       try {
-        const lang = langFor(speaker);
         const wav = await toWav(blob);
-        const text = await api.transcribe(wav, lang.stt || lang.speech);
-        if (!text) {
-          setBusy(null);
-          return setError("Didn't catch that. Try again a little closer to the phone.");
-        }
-        await say(speaker, text);
+        await runTurn(speaker, { audio: wav });
       } catch (err) {
         setBusy(null);
         handleApiError(err);
@@ -182,7 +268,7 @@ export default function App() {
     if (!text || busy) return;
     unlockSpeech();
     setDraft('');
-    say(draftSpeaker, text);
+    runTurn(draftSpeaker, { text });
   };
 
   const swapLanguages = () => {
@@ -202,7 +288,12 @@ export default function App() {
 
   // ---- screens ----
   if (phase === 'loading') {
-    return <main className="center-screen" aria-busy="true"><div className="spinner" /></main>;
+    return (
+      <main className="center-screen" aria-busy="true">
+        <div className="spinner" />
+        {slowWake && <p>Waking up the server. The first open after a break can take up to a minute.</p>}
+      </main>
+    );
   }
   if (phase === 'unreachable') {
     return (
@@ -250,13 +341,19 @@ export default function App() {
           return (
             <article key={m.id} className={`bubble ${m.speaker}`}>
               <p className="translation" lang={to.speech} dir={to.rtl ? 'rtl' : 'auto'}>
-                {m.translation}
+                {m.translation ?? (
+                  <span className="dots" aria-label="Translating">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                )}
               </p>
               <p className="original" lang={from.speech} dir={from.rtl ? 'rtl' : 'auto'}>
                 {m.original}
               </p>
               <div className="bubble-actions">
-                <button type="button" onClick={() => speak(m.translation, to.speech)} aria-label="Play out loud">
+                <button type="button" onClick={() => readAloud(m)} disabled={!m.translation} aria-label="Play out loud">
                   <SpeakerIcon width={18} height={18} />
                 </button>
                 <button type="button" onClick={() => setShowing(m)} aria-label="Show large">
@@ -286,7 +383,7 @@ export default function App() {
                 className="chip"
                 onClick={() => {
                   unlockSpeech();
-                  say('me', s);
+                  runTurn('me', { text: s });
                 }}
               >
                 {s}
@@ -349,8 +446,23 @@ export default function App() {
         <div className="footer-row">
           <label className="toggle">
             <input type="checkbox" checked={autoSpeak} onChange={(e) => setAutoSpeak(e.target.checked)} />
-            Read translations aloud
+            Read aloud
           </label>
+          <select
+            className="voice-select"
+            value={voice}
+            onChange={(e) => {
+              unlockSpeech();
+              setVoice(e.target.value);
+            }}
+            aria-label="Voice"
+          >
+            {VOICES.filter((v) => v.id === 'phone' || features.speak).map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.label}
+              </option>
+            ))}
+          </select>
           <button type="button" className="text-button" onClick={clearConversation} disabled={!messages.length}>
             <TrashIcon width={16} height={16} /> Clear
           </button>
@@ -361,7 +473,7 @@ export default function App() {
         <ShowOverlay
           message={showing}
           language={findLanguage(showing.to)}
-          onSpeak={() => speak(showing.translation, findLanguage(showing.to).speech)}
+          onSpeak={() => readAloud(showing)}
           onClose={() => setShowing(null)}
         />
       )}

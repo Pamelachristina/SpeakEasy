@@ -63,6 +63,79 @@ function createApp({ services, passcode = process.env.APP_PASSCODE, staticDir, r
     }
   });
 
+  // Read a translation aloud with a natural Google voice (used for replays
+  // and for suggestions you tap). Returns MP3.
+  api.post('/speak', async (req, res, next) => {
+    try {
+      const text = cleanText(req.body?.text);
+      const language = cleanLanguage(req.body?.language);
+      if (!text || !language) return res.status(400).json({ error: 'Send text and a language.' });
+      const audio = await services.synthesize(text, language, cleanVoice(req.body?.voice));
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.type('audio/mpeg').send(audio);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // One whole conversation turn in a single round trip:
+  //   (audio → text) → translation → spoken audio
+  // Results stream back as JSON lines the moment each step finishes, so the
+  // phone can show the words before the voice is ready.
+  api.post('/turn', upload.single('audio'), async (req, res, next) => {
+    const from = cleanLanguage(req.body?.from);
+    const to = cleanLanguage(req.body?.to);
+    const listenAs = cleanLanguage(req.body?.listenAs);
+    const speakAs = cleanLanguage(req.body?.speakAs);
+    const voice = cleanVoice(req.body?.voice);
+    let text = cleanText(req.body?.text);
+    if (!to || (!text && !req.file?.buffer?.length)) {
+      return res.status(400).json({ error: 'Send audio or text, and a target language.' });
+    }
+
+    res.status(200).type('application/x-ndjson');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Accel-Buffering', 'no');
+    const send = (event) => res.write(`${JSON.stringify(event)}\n`);
+    const timings = {};
+    const timed = async (name, fn) => {
+      const t0 = Date.now();
+      try {
+        return await fn();
+      } finally {
+        timings[name] = Date.now() - t0;
+      }
+    };
+
+    try {
+      if (!text) {
+        text = await timed('transcribe', () => services.transcribe(req.file.buffer, req.file.mimetype, listenAs));
+        send({ type: 'heard', text });
+        if (!text) return send({ type: 'done', timings });
+      }
+      const translation = await timed('translate', () => services.translate(text, from, to));
+      send({ type: 'translation', text, translation });
+
+      if (speakAs && voice !== 'phone' && services.status.speak) {
+        try {
+          const audio = await timed('speak', () => services.synthesize(translation, speakAs, voice));
+          send({ type: 'audio', mime: 'audio/mpeg', audio: audio.toString('base64') });
+        } catch (err) {
+          // The words already arrived; the phone falls back to its own voice.
+          console.error('[api] /turn voice failed:', err.message);
+          send({ type: 'audio-failed' });
+        }
+      }
+      send({ type: 'done', timings });
+    } catch (err) {
+      console.error('[api] /turn failed:', err.message);
+      send({ type: 'error', error: err.expose ? err.message : 'Something went wrong. Please try again.' });
+    } finally {
+      console.log(`[turn] ${Object.entries(timings).map(([k, v]) => `${k} ${v}ms`).join(', ') || 'no work'}`);
+      res.end();
+    }
+  });
+
   api.post('/suggest', async (req, res, next) => {
     try {
       const heard = cleanText(req.body?.heard);
@@ -132,6 +205,10 @@ function cleanText(value) {
 
 function cleanLanguage(value) {
   return typeof value === 'string' && LANGUAGE_CODE.test(value) ? value : undefined;
+}
+
+function cleanVoice(value) {
+  return ['female', 'male', 'phone'].includes(value) ? value : 'female';
 }
 
 function cleanName(value) {

@@ -55,7 +55,73 @@ async function request(path, { body, timeoutMs = 25000, passcode = getPasscode()
   }
 }
 
+// One conversation turn in a single request. The server streams JSON lines:
+// heard → translation → audio → done. onEvent is called for each as it lands.
+async function turn({ audio, ...fields }, onEvent) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) if (v) form.append(k, v);
+  if (audio) form.append('audio', audio, 'speech.wav');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+  let res;
+  try {
+    res = await fetch('/api/turn', { method: 'POST', headers: { 'x-passcode': getPasscode() }, body: form, signal: controller.signal });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err.name === 'AbortError') throw new ApiError('The server took too long. Check your connection and try again.', 0);
+    throw new ApiError(navigator.onLine === false ? "You're offline. Translation needs an internet connection." : "Couldn't reach the server.", 0);
+  }
+  if (!res.ok) {
+    clearTimeout(timer);
+    const data = await res.json().catch(() => ({}));
+    throw new ApiError(data.error || 'Something went wrong. Please try again.', res.status);
+  }
+
+  let buffered = '';
+  const handle = (line) => {
+    if (!line.trim()) return;
+    const event = JSON.parse(line);
+    if (event.type === 'error') throw new ApiError(event.error, 500);
+    onEvent(event);
+  };
+  try {
+    if (res.body?.getReader) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffered += decoder.decode(value, { stream: true });
+        const lines = buffered.split('\n');
+        buffered = lines.pop();
+        lines.forEach(handle);
+      }
+      handle(buffered);
+    } else {
+      (await res.text()).split('\n').forEach(handle);
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError('The connection dropped. Please try again.', 0);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function speakAudio(text, language, voice) {
+  const res = await fetch('/api/speak', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-passcode': getPasscode() },
+    body: JSON.stringify({ text, language, voice }),
+  });
+  if (!res.ok) throw new ApiError('Voice unavailable.', res.status);
+  return res.blob();
+}
+
 export const api = {
+  turn,
+  speakAudio,
   status: () => request('status'),
   checkPasscode: (passcode) => request('check-passcode', { body: {}, passcode }),
   translate: (text, from, to) => request('translate', { body: { text, from, to } }).then((d) => d.translation),

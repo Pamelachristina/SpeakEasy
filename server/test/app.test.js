@@ -8,7 +8,7 @@ const { createServices, parseSuggestions, googleAuth, wavSampleRate } = require(
 
 const calls = [];
 const fakeServices = {
-  status: { translate: true, transcribe: true, suggest: true },
+  status: { translate: true, transcribe: true, suggest: true, speak: true },
   async translate(text, from, to) {
     calls.push(['translate', text, from, to]);
     if (text === 'boom') throw new Error('secret upstream detail');
@@ -17,6 +17,11 @@ const fakeServices = {
   async transcribe(buffer, mime, lang) {
     calls.push(['transcribe', buffer.length, mime, lang]);
     return 'hola';
+  },
+  async synthesize(text, lang, voice) {
+    calls.push(['synthesize', text, lang, voice]);
+    if (text.includes('novoice')) throw new Error('tts down');
+    return Buffer.from('ID3fake-mp3');
   },
   async suggest(args) {
     calls.push(['suggest', args]);
@@ -94,7 +99,7 @@ test('Google Speech-to-Text is called over REST with the API key and LINEAR16', 
     return { ok: true, json: async () => ({ results: [{ alternatives: [{ transcript: 'Soy de Madrid' }] }, { alternatives: [{ transcript: '¿y tú?' }] }] }) };
   };
   const services = createServices({ GOOGLE_API_KEY: 'gkey' }, { fetchImpl });
-  assert.deepEqual(services.status, { translate: true, transcribe: true, suggest: false });
+  assert.deepEqual(services.status, { translate: true, transcribe: true, speak: true, suggest: false });
   const text = await services.transcribe(fakeWav(48000), 'audio/wav', 'es-ES');
   assert.equal(text, 'Soy de Madrid ¿y tú?');
   assert.match(sent.url, /speech:recognize\?key=gkey$/);
@@ -168,4 +173,70 @@ test('google credentials prefer API key, then JSON env', () => {
 test('Claude suggestions are switched on by ANTHROPIC_API_KEY', () => {
   assert.equal(createServices({ ANTHROPIC_API_KEY: 'sk-ant-test' }).status.suggest, true);
   assert.equal(createServices({}).status.suggest, false);
+});
+
+async function turn(fields, audio) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.append(k, v);
+  if (audio) form.append('audio', new Blob([audio], { type: 'audio/wav' }), 'speech.wav');
+  const r = await fetch(base + '/api/turn', { method: 'POST', headers: { 'x-passcode': 'letmein' }, body: form });
+  const lines = (await r.text()).trim().split('\n').map((l) => JSON.parse(l));
+  return { status: r.status, type: r.headers.get('content-type'), events: lines };
+}
+
+test('turn: audio in, words then voice out, in one round trip', async () => {
+  const { status, type, events } = await turn({ from: 'es', to: 'en', listenAs: 'es-ES', speakAs: 'en-US', voice: 'male' }, fakeWav());
+  assert.equal(status, 200);
+  assert.match(type, /ndjson/);
+  assert.deepEqual(events.map((e) => e.type), ['heard', 'translation', 'audio', 'done']);
+  assert.equal(events[0].text, 'hola');
+  assert.equal(events[1].translation, '[en] hola');
+  assert.equal(Buffer.from(events[2].audio, 'base64').toString(), 'ID3fake-mp3');
+  assert.deepEqual(calls.at(-1), ['synthesize', '[en] hola', 'en-US', 'male']);
+  assert.ok('transcribe' in events[3].timings);
+});
+
+test('turn: typed text skips transcription; phone voice skips Google voice', async () => {
+  const { events } = await turn({ text: 'Hello', from: 'en', to: 'es', speakAs: 'es-ES', voice: 'phone' });
+  assert.deepEqual(events.map((e) => e.type), ['translation', 'done']);
+});
+
+test('turn: a voice failure still delivers the words', async () => {
+  const { events } = await turn({ text: 'novoice please', to: 'es', speakAs: 'es-ES' });
+  assert.deepEqual(events.map((e) => e.type), ['translation', 'audio-failed', 'done']);
+});
+
+test('turn: translation failure is reported without details', async () => {
+  const { events } = await turn({ text: 'boom', to: 'es' });
+  assert.equal(events.at(-1).type, 'error');
+  assert.doesNotMatch(events.at(-1).error, /secret/);
+});
+
+test('turn: needs audio or text', async () => {
+  const r = await fetch(base + '/api/turn', { method: 'POST', headers: { 'x-passcode': 'letmein' }, body: new FormData() });
+  assert.equal(r.status, 400);
+});
+
+test('speak returns MP3 audio', async () => {
+  const r = await post('/api/speak', { text: 'Hola', language: 'es-ES', voice: 'weird' });
+  assert.equal(r.headers.get('content-type'), 'audio/mpeg');
+  assert.equal(Buffer.from(await r.arrayBuffer()).toString(), 'ID3fake-mp3');
+  assert.deepEqual(calls.at(-1), ['synthesize', 'Hola', 'es-ES', 'female']);
+});
+
+test('Google Text-to-Speech uses a Chirp 3 HD voice and falls back when a language has none', async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    sent.push({ url, body });
+    if (body.voice.name) return { ok: false, status: 400, json: async () => ({ error: { message: 'voice not found' } }) };
+    return { ok: true, json: async () => ({ audioContent: Buffer.from('mp3').toString('base64') }) };
+  };
+  const services = createServices({ GOOGLE_API_KEY: 'gkey' }, { fetchImpl });
+  const audio = await services.synthesize('Kumusta', 'fil-PH', 'male');
+  assert.equal(audio.toString(), 'mp3');
+  assert.match(sent[0].url, /text:synthesize\?key=gkey$/);
+  assert.equal(sent[0].body.voice.name, 'fil-PH-Chirp3-HD-Charon');
+  assert.deepEqual(sent[1].body.voice, { languageCode: 'fil-PH', ssmlGender: 'MALE' });
+  assert.equal(sent[1].body.audioConfig.audioEncoding, 'MP3');
 });

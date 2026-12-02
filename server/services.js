@@ -4,12 +4,17 @@ const fs = require('fs');
 const path = require('path');
 const Anthropic = require('@anthropic-ai/sdk');
 const { Translate } = require('@google-cloud/translate').v2;
-const speech = require('@google-cloud/speech');
+const { GoogleAuth } = require('google-auth-library');
 
 const LOCAL_KEY_FILE = path.join(__dirname, '..', 'credentials', 'google-cloud-key.json');
 const SPEECH_REST_URL = 'https://speech.googleapis.com/v1/speech:recognize';
+const TTS_REST_URL = 'https://texttospeech.googleapis.com/v1/text:synthesize';
 
-// Google (Translate and Speech-to-Text) accepts three kinds of credentials.
+// Natural-sounding Google voices. "Chirp 3 HD" voices are Google's most
+// human-like; where a language doesn't have one, Google picks its best default.
+const VOICE_NAMES = { female: 'Aoede', male: 'Charon' };
+
+// Google (Translate, Speech-to-Text and Text-to-Speech) accepts three kinds of credentials.
 // Pick whichever is set:
 //  1. GOOGLE_API_KEY: a plain API key (easiest for hosting)
 //  2. GOOGLE_CREDENTIALS_JSON: the whole service-account JSON pasted into one env var
@@ -38,7 +43,25 @@ const SUGGESTION_SCHEMA = {
 function createServices(env = process.env, { fetchImpl = globalThis.fetch } = {}) {
   const google = googleAuth(env);
   const translator = google ? new Translate(google.apiKey ? { key: google.apiKey } : google.clientOptions) : null;
-  const speechClient = google?.clientOptions ? new speech.SpeechClient(google.clientOptions) : null;
+  const googleAuthClient = google?.clientOptions
+    ? new GoogleAuth({ ...google.clientOptions, scopes: ['https://www.googleapis.com/auth/cloud-platform'] })
+    : null;
+
+  // Calls a Google REST API with either the API key or the service account.
+  async function googleRest(url, body, label) {
+    const headers = { 'content-type': 'application/json' };
+    let target = url;
+    if (google.apiKey) target = `${url}?key=${encodeURIComponent(google.apiKey)}`;
+    else Object.assign(headers, await googleAuthClient.getRequestHeaders());
+    const res = await fetchImpl(target, { method: 'POST', headers, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(`${label} ${res.status}: ${data.error?.message || 'request failed'}`);
+      err.upstreamStatus = res.status;
+      throw err;
+    }
+    return data;
+  }
   const claude = env.ANTHROPIC_API_KEY ? new Anthropic({ apiKey: env.ANTHROPIC_API_KEY }) : null;
   const suggestModel = env.CLAUDE_MODEL || 'claude-opus-5-5';
 
@@ -46,6 +69,7 @@ function createServices(env = process.env, { fetchImpl = globalThis.fetch } = {}
     status: {
       translate: Boolean(translator),
       transcribe: Boolean(google),
+      speak: Boolean(google),
       suggest: Boolean(claude),
     },
 
@@ -68,23 +92,28 @@ function createServices(env = process.env, { fetchImpl = globalThis.fetch } = {}
         },
         audio: { content: buffer.toString('base64') },
       };
-      let results;
-      if (google.apiKey) {
-        const res = await fetchImpl(`${SPEECH_REST_URL}?key=${encodeURIComponent(google.apiKey)}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(request),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(`Speech-to-Text ${res.status}: ${data.error?.message || 'request failed'}`);
-        results = data.results;
-      } else {
-        [{ results }] = await speechClient.recognize(request);
-      }
+      const { results } = await googleRest(SPEECH_REST_URL, request, 'Speech-to-Text');
       return (results || [])
         .map((r) => r.alternatives?.[0]?.transcript || '')
         .join(' ')
         .trim();
+    },
+
+    // Returns MP3 bytes of the text read aloud by a natural Google voice.
+    async synthesize(text, languageCode, voice = 'female') {
+      if (!google) throw new ServiceUnavailable('Natural voices are not configured on the server.');
+      const audioConfig = { audioEncoding: 'MP3' };
+      const name = VOICE_NAMES[voice] && `${languageCode}-Chirp3-HD-${VOICE_NAMES[voice]}`;
+      const gender = voice === 'male' ? 'MALE' : 'FEMALE';
+      let data;
+      try {
+        data = await googleRest(TTS_REST_URL, { input: { text }, voice: { languageCode, name }, audioConfig }, 'Text-to-Speech');
+      } catch (err) {
+        if (err.upstreamStatus !== 400 || !name) throw err;
+        // This language has no Chirp 3 HD voice: let Google choose its best one.
+        data = await googleRest(TTS_REST_URL, { input: { text }, voice: { languageCode, ssmlGender: gender }, audioConfig }, 'Text-to-Speech');
+      }
+      return Buffer.from(data.audioContent || '', 'base64');
     },
 
     async suggest({ heard, myLanguageName, theirLanguageName }) {

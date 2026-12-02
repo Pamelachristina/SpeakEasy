@@ -143,27 +143,81 @@ export function encodeWav(samples, sampleRate) {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-// ---- Reading aloud ----
+// ---- Playing natural voices (MP3 from the server) ----
+
+// One shared <audio> element. iOS only lets a page play sound after a tap, but
+// once an element has played from a tap it can play again later on its own.
+// unlockSpeech() does that "first play" with a silent clip.
+const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+let player = null;
+let currentUrl = null;
+
+function getPlayer() {
+  if (!player && typeof Audio !== 'undefined') {
+    player = new Audio();
+    player.preload = 'auto';
+    player.setAttribute('playsinline', '');
+  }
+  return player;
+}
+
+export function base64ToBlob(base64, type = 'audio/mpeg') {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  return new Blob([bytes], { type });
+}
+
+// Plays an audio Blob. Resolves true if playback started.
+export async function playAudio(blob) {
+  const p = getPlayer();
+  if (!p || !blob) return false;
+  stopSpeaking();
+  if (currentUrl) URL.revokeObjectURL(currentUrl);
+  currentUrl = URL.createObjectURL(blob);
+  p.src = currentUrl;
+  try {
+    await p.play();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---- Phone voice (backup, and the "Phone voice" setting) ----
 
 let unlocked = false;
 
 // iOS only lets a page speak after speech was started from a tap. Call this
 // from any tap handler so later, automatic read-alouds work.
 export function unlockSpeech() {
-  if (unlocked || !window.speechSynthesis) return;
-  const u = new SpeechSynthesisUtterance(' ');
-  u.volume = 0;
-  window.speechSynthesis.speak(u);
+  if (unlocked) return;
   unlocked = true;
+  const p = getPlayer();
+  if (p) {
+    p.src = SILENT_WAV;
+    p.play().catch(() => {});
+  }
+  if (window.speechSynthesis) {
+    const u = new SpeechSynthesisUtterance(' ');
+    u.volume = 0;
+    window.speechSynthesis.speak(u);
+  }
 }
 
+// Apple ships joke voices (Bad News, Bells, Zarvox...) in the same list; skip them.
+const NOVELTY = /bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|albert|fred|junior|ralph|kathy|grandma|grandpa|eddy|flo|reed|rocko|sandy|shelley/i;
+
 function pickVoice(lang) {
-  const voices = window.speechSynthesis.getVoices();
+  const voices = window.speechSynthesis.getVoices().filter((v) => !NOVELTY.test(v.name));
   const exact = voices.filter((v) => v.lang.replace('_', '-').toLowerCase() === lang.toLowerCase());
   const base = lang.split('-')[0].toLowerCase();
   const loose = voices.filter((v) => v.lang.toLowerCase().startsWith(base));
   const pool = exact.length ? exact : loose;
-  return pool.find((v) => v.localService && /premium|enhanced/i.test(v.name)) || pool.find((v) => v.default) || pool[0];
+  return (
+    pool.find((v) => /premium/i.test(v.name)) ||
+    pool.find((v) => /enhanced|neural|natural/i.test(v.name)) ||
+    pool.find((v) => v.default) ||
+    pool[0]
+  );
 }
 
 export function canSpeak() {
@@ -172,7 +226,7 @@ export function canSpeak() {
 
 export function speak(text, lang, { rate = 0.95 } = {}) {
   if (!canSpeak() || !text) return;
-  window.speechSynthesis.cancel();
+  stopSpeaking();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = lang;
   u.rate = rate;
@@ -183,4 +237,5 @@ export function speak(text, lang, { rate = 0.95 } = {}) {
 
 export function stopSpeaking() {
   if (canSpeak()) window.speechSynthesis.cancel();
+  if (player && !player.paused) player.pause();
 }
